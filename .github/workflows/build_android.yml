@@ -1,11 +1,8 @@
-
 name: Build Yalla Da7 Android APK
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -34,6 +31,13 @@ jobs:
             flutter create --org com.yallada7.app --project-name yalla_da7 --platforms=android .
           fi
 
+      - name: Add notification permissions
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ] && ! grep -q "POST_NOTIFICATIONS" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>\n    <application|' "$MANIFEST"
+          fi
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -59,52 +63,61 @@ jobs:
           text = app.read_text()
           is_kts = app.suffix == ".kts"
 
-          if re.search(r"(?m)^\s*compileSdk\s*(?:=\s*)?\d+", text):
+          # Set compile SDK to 36, or add it if missing.
+          if re.search(r"(?m)^\s*compileSdk\s*(?:=\s*)?.+", text):
               text = re.sub(
-                  r"(?m)^(\s*)compileSdk\s*(?:=\s*)?\d+",
+                  r"(?m)^(\s*)compileSdk\s*(?:=\s*)?.*",
                   r"\g<1>compileSdk = 36" if is_kts else r"\g<1>compileSdkVersion 36",
                   text, count=1
               )
-          elif re.search(r"(?m)^\s*compileSdkVersion\s+\d+", text):
+          elif re.search(r"(?m)^\s*compileSdkVersion\s+.+", text):
               text = re.sub(
-                  r"(?m)^(\s*)compileSdkVersion\s+\d+",
+                  r"(?m)^(\s*)compileSdkVersion\s+.+",
                   r"\g<1>compileSdkVersion 36",
                   text, count=1
               )
           else:
-              raise SystemExit("Could not find compileSdk in app Gradle file")
+              match = re.search(r"(?m)^(\s*)android\s*\{", text)
+              if not match:
+                  raise SystemExit("Could not find android block in app Gradle file")
+              indent = match.group(1) + "    "
+              sdk_line = (
+                  indent + "compileSdk = 36\n"
+                  if is_kts else
+                  indent + "compileSdkVersion 36\n"
+              )
+              text = text[:match.end()] + "\n" + sdk_line + text[match.end():]
 
+          # Enable core library desugaring.
           if "isCoreLibraryDesugaringEnabled" not in text and "coreLibraryDesugaringEnabled" not in text:
-              if is_kts:
-                  text = re.sub(
-                      r"(compileOptions\s*\{)",
-                      r"\1\n        isCoreLibraryDesugaringEnabled = true",
-                      text, count=1
-                  )
-              else:
-                  text = re.sub(
-                      r"(compileOptions\s*\{)",
-                      r"\1\n        coreLibraryDesugaringEnabled true",
-                      text, count=1
-                  )
+              text = re.sub(
+                  r"(compileOptions\s*\{)",
+                  r"\1\n        " + (
+                      "isCoreLibraryDesugaringEnabled = true"
+                      if is_kts else
+                      "coreLibraryDesugaringEnabled true"
+                  ),
+                  text, count=1
+              )
 
+          # Add desugaring dependency.
           if "desugar_jdk_libs" not in text:
               dep = (
                   '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
                   if is_kts else
                   "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
               )
-              text = re.sub(
-                  r"(?m)^(dependencies\s*\{)",
-                  lambda m: m.group(1) + "\n" + dep,
-                  text, count=1
-              )
+              match = re.search(r"(?m)^dependencies\s*\{", text)
+              if match:
+                  text = text[:match.end()] + "\n" + dep + text[match.end():]
+              else:
+                  text += "\n\ndependencies {\n" + dep + "\n}\n"
 
           app.write_text(text)
+          print("App Gradle configured successfully.")
 
-          # Patch Android library plugins in the Pub cache to API 36.
+          # Patch plugin Android Gradle files in Pub cache.
           pub_cache = Path.home() / ".pub-cache" / "hosted" / "pub.dev"
-
           if pub_cache.exists():
               for gradle in pub_cache.glob("*/android/build.gradle*"):
                   try:
@@ -112,10 +125,9 @@ jobs:
                   except Exception:
                       continue
 
-                  updated = source
                   updated = re.sub(
                       r"(?m)^(\s*compileSdkVersion\s+)(?:\d+|flutter\.compileSdkVersion)\b",
-                      r"\g<1>36", updated
+                      r"\g<1>36", source
                   )
                   updated = re.sub(
                       r"(?m)^(\s*compileSdk\s*=\s*)(?:\d+|flutter\.compileSdkVersion)\b",
@@ -129,7 +141,7 @@ jobs:
                   if updated != source:
                       gradle.write_text(updated)
 
-          print("Android SDK configuration completed.")
+          print("Android SDK 36 and desugaring configuration completed.")
           PY
 
       - name: Generate App Icons
@@ -138,7 +150,7 @@ jobs:
       - name: Build Release APK
         run: flutter build apk --release
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: Yalla-Da7-release-apk
