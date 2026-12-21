@@ -1,3 +1,4 @@
+
 name: Build Yalla Da7 Android APK
 
 on:
@@ -41,7 +42,7 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Configure Android SDK and Desugaring
+      - name: Configure Android SDK, Desugaring and Lint
         shell: bash
         run: |
           python3 <<'PY'
@@ -49,6 +50,7 @@ jobs:
           import re
 
           android = Path("android")
+
           app = next(
               (p for p in [
                   android / "app" / "build.gradle.kts",
@@ -63,7 +65,7 @@ jobs:
           text = app.read_text()
           is_kts = app.suffix == ".kts"
 
-          # Set compile SDK to 36, or add it if missing.
+          # Configure compile SDK 36.
           if re.search(r"(?m)^\s*compileSdk\s*(?:=\s*)?.+", text):
               text = re.sub(
                   r"(?m)^(\s*)compileSdk\s*(?:=\s*)?.*",
@@ -79,16 +81,16 @@ jobs:
           else:
               match = re.search(r"(?m)^(\s*)android\s*\{", text)
               if not match:
-                  raise SystemExit("Could not find android block in app Gradle file")
-              indent = match.group(1) + "    "
+                  raise SystemExit("Could not find android block")
+
               sdk_line = (
-                  indent + "compileSdk = 36\n"
+                  "    compileSdk = 36\n"
                   if is_kts else
-                  indent + "compileSdkVersion 36\n"
+                  "    compileSdkVersion 36\n"
               )
               text = text[:match.end()] + "\n" + sdk_line + text[match.end():]
 
-          # Enable core library desugaring.
+          # Enable desugaring.
           if "isCoreLibraryDesugaringEnabled" not in text and "coreLibraryDesugaringEnabled" not in text:
               text = re.sub(
                   r"(compileOptions\s*\{)",
@@ -107,6 +109,7 @@ jobs:
                   if is_kts else
                   "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
               )
+
               match = re.search(r"(?m)^dependencies\s*\{", text)
               if match:
                   text = text[:match.end()] + "\n" + dep + text[match.end():]
@@ -114,10 +117,10 @@ jobs:
                   text += "\n\ndependencies {\n" + dep + "\n}\n"
 
           app.write_text(text)
-          print("App Gradle configured successfully.")
 
-          # Patch plugin Android Gradle files in Pub cache.
+          # Patch cached Android plugins to compile SDK 36.
           pub_cache = Path.home() / ".pub-cache" / "hosted" / "pub.dev"
+
           if pub_cache.exists():
               for gradle in pub_cache.glob("*/android/build.gradle*"):
                   try:
@@ -141,11 +144,31 @@ jobs:
                   if updated != source:
                       gradle.write_text(updated)
 
-          print("Android SDK 36 and desugaring configuration completed.")
-          PY
+          # Disable only the crashing release lint tasks in Android libraries.
+          lint_config = """
+          subprojects {
+              plugins.withId("com.android.library") {
+                  tasks.configureEach {
+                      if (name == "lintVitalAnalyzeRelease" || name == "lintVitalRelease") {
+                          enabled = false
+                      }
+                  }
+              }
+          }
+          """
 
-      - name: Generate App Icons
-        run: dart run flutter_launcher_icons
+          root_gradle = android / "build.gradle"
+
+          if not root_gradle.exists():
+              root_gradle = android / "build.gradle.kts"
+
+          if root_gradle.exists():
+              root_text = root_gradle.read_text()
+              if "lintVitalAnalyzeRelease" not in root_text:
+                  root_gradle.write_text(root_text + "\n" + lint_config)
+
+          print("Android configuration completed.")
+          PY
 
       - name: Build Release APK
         run: flutter build apk --release
