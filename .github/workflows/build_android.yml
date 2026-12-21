@@ -1,0 +1,146 @@
+
+name: Build Yalla Da7 Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create Android platform if missing
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --org com.yallada7.app --project-name yalla_da7 --platforms=android .
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Configure Android SDK and Desugaring
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          android = Path("android")
+          app = next(
+              (p for p in [
+                  android / "app" / "build.gradle.kts",
+                  android / "app" / "build.gradle"
+              ] if p.exists()),
+              None
+          )
+
+          if app is None:
+              raise SystemExit("App Gradle file not found")
+
+          text = app.read_text()
+          is_kts = app.suffix == ".kts"
+
+          if re.search(r"(?m)^\s*compileSdk\s*(?:=\s*)?\d+", text):
+              text = re.sub(
+                  r"(?m)^(\s*)compileSdk\s*(?:=\s*)?\d+",
+                  r"\g<1>compileSdk = 36" if is_kts else r"\g<1>compileSdkVersion 36",
+                  text, count=1
+              )
+          elif re.search(r"(?m)^\s*compileSdkVersion\s+\d+", text):
+              text = re.sub(
+                  r"(?m)^(\s*)compileSdkVersion\s+\d+",
+                  r"\g<1>compileSdkVersion 36",
+                  text, count=1
+              )
+          else:
+              raise SystemExit("Could not find compileSdk in app Gradle file")
+
+          if "isCoreLibraryDesugaringEnabled" not in text and "coreLibraryDesugaringEnabled" not in text:
+              if is_kts:
+                  text = re.sub(
+                      r"(compileOptions\s*\{)",
+                      r"\1\n        isCoreLibraryDesugaringEnabled = true",
+                      text, count=1
+                  )
+              else:
+                  text = re.sub(
+                      r"(compileOptions\s*\{)",
+                      r"\1\n        coreLibraryDesugaringEnabled true",
+                      text, count=1
+                  )
+
+          if "desugar_jdk_libs" not in text:
+              dep = (
+                  '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")'
+                  if is_kts else
+                  "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+              )
+              text = re.sub(
+                  r"(?m)^(dependencies\s*\{)",
+                  lambda m: m.group(1) + "\n" + dep,
+                  text, count=1
+              )
+
+          app.write_text(text)
+
+          # Patch Android library plugins in the Pub cache to API 36.
+          pub_cache = Path.home() / ".pub-cache" / "hosted" / "pub.dev"
+
+          if pub_cache.exists():
+              for gradle in pub_cache.glob("*/android/build.gradle*"):
+                  try:
+                      source = gradle.read_text()
+                  except Exception:
+                      continue
+
+                  updated = source
+                  updated = re.sub(
+                      r"(?m)^(\s*compileSdkVersion\s+)(?:\d+|flutter\.compileSdkVersion)\b",
+                      r"\g<1>36", updated
+                  )
+                  updated = re.sub(
+                      r"(?m)^(\s*compileSdk\s*=\s*)(?:\d+|flutter\.compileSdkVersion)\b",
+                      r"\g<1>36", updated
+                  )
+                  updated = re.sub(
+                      r"(?m)^(\s*compileSdk\s+)(?:\d+|flutter\.compileSdkVersion)\b",
+                      r"\g<1>36", updated
+                  )
+
+                  if updated != source:
+                      gradle.write_text(updated)
+
+          print("Android SDK configuration completed.")
+          PY
+
+      - name: Generate App Icons
+        run: dart run flutter_launcher_icons
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yalla-Da7-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
